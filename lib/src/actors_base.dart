@@ -4,15 +4,17 @@ import 'dart:isolate';
 import 'stub_actor.dart'
     if (dart.library.io) 'isolate/isolate_actor.dart'
     if (dart.library.html) 'web_worker/web_worker_actor.dart';
+import 'main_actor.dart';
+import 'method_call.dart';
 
 final _actorTerminate = 1;
 
-class _Message {
+class ActorMessage {
   final int id;
   final Object? content;
   final String? stackTraceString;
 
-  const _Message(this.id, this.content, {this.stackTraceString});
+  const ActorMessage(this.id, this.content, {this.stackTraceString});
 
   StackTrace? get stacktrace => stackTraceString != null
       ? StackTrace.fromString(stackTraceString!)
@@ -24,8 +26,9 @@ class _Message {
 class _BoostrapData<M, A> {
   final SendPort sendPort;
   final Handler<M, A> handler;
+  final SendPort? mainActorPort;
 
-  const _BoostrapData(this.sendPort, this.handler);
+  const _BoostrapData(this.sendPort, this.handler, [this.mainActorPort]);
 }
 
 /// An [Exception] that holds information about an [Error] thrown in a remote
@@ -87,6 +90,27 @@ mixin Messenger<M, A> {
   FutureOr close();
 }
 
+/// A mixin that adds a [call] method to a [Messenger].
+///
+/// The [call] method sends a [MethodCall] message, which can be handled
+/// by a [MethodHandler].
+mixin MethodCaller<M, A> on Messenger<M, A> {
+  /// Send a method call and get a [Future] to receive the answer at some later
+  /// point in time, asynchronously.
+  FutureOr<dynamic> call(Symbol method,
+      [List positionalArguments = const [],
+      Map<Symbol, dynamic> namedArguments = const {}]) {
+    return send(MethodCall(method, positionalArguments, namedArguments) as M);
+  }
+}
+
+/// An [Actor] that supports [MethodCall]s.
+class MethodActor extends Actor<Object?, Object?>
+    with MethodCaller<Object?, Object?> {
+  /// Creates a [MethodActor] that handles messages with the given [Handler].
+  MethodActor(Handler<Object?, Object?> handler) : super(handler);
+}
+
 /// An [Actor] is an entity that can send messages to a [Handler]
 /// running inside a Dart [Isolate].
 ///
@@ -107,9 +131,14 @@ mixin Messenger<M, A> {
 /// Notice that an [Actor] cannot return a [Stream] of any kind, only a single
 /// [FutureOr] of type [A]. To return a [Stream], use [StreamActor] instead.
 class Actor<M, A> with Messenger<M, A> {
+  static SendPort? _mainActorPort;
+
+  /// Internal use only.
+  static void setMainActorPort(SendPort port) => _mainActorPort = port;
+
   late final ActorImpl _isolate;
   final ReceivePort _localPort;
-  late final Stream<_Message> _answerStream;
+  late final Stream<ActorMessage> _answerStream;
   late final Future<SendPort> _sendPort;
   int _currentId = -2 ^ 30;
   bool _isClosed = false;
@@ -120,12 +149,14 @@ class Actor<M, A> with Messenger<M, A> {
   Actor(Handler<M, A> handler) : _localPort = ReceivePort() {
     _validateGenericType();
 
-    _answerStream = _localPort.cast<_Message>().asBroadcastStream();
+    _answerStream = _localPort.cast<ActorMessage>().asBroadcastStream();
     final id = _currentId++;
     _sendPort = _waitForRemotePort(id);
     _isolate = ActorImpl()
       ..spawn(
-          _remote, _Message(id, _BoostrapData(_localPort.sendPort, handler)));
+          _remote,
+          ActorMessage(
+              id, _BoostrapData(_localPort.sendPort, handler, _mainActorPort)));
   }
 
   /// Creates an [Actor] based on a handler function.
@@ -157,8 +188,8 @@ class Actor<M, A> with Messenger<M, A> {
     final id = _currentId++;
     final completer = Completer<A>();
     final futureAnswer = _answerStream.firstWhere((m) => m.id == id);
-    _sendPort.then((s) => s.send(_Message(id, message)));
-    futureAnswer.then((_Message answer) {
+    _sendPort.then((s) => s.send(ActorMessage(id, message)));
+    futureAnswer.then((ActorMessage answer) {
       if (answer.isError) {
         // if the answer is an error, its content will never be null
         completer.completeError(answer.content!, answer.stacktrace);
@@ -178,7 +209,7 @@ class Actor<M, A> with Messenger<M, A> {
     final ack = _answerStream
         .firstWhere((msg) => msg.content == #actor_terminated)
         .timeout(const Duration(seconds: 5),
-            onTimeout: () => const _Message(0, #timeout));
+            onTimeout: () => const ActorMessage(0, #timeout));
     (await _sendPort).send(_actorTerminate);
     await ack;
     _localPort.close();
@@ -225,7 +256,7 @@ class StreamActor<M, A> extends Actor<M, Stream<A>> {
         controller.add(content as A);
       }
     }, onDone: controller.close);
-    _sendPort.then((s) => s.send(_Message(id, message)));
+    _sendPort.then((s) => s.send(ActorMessage(id, message)));
     return controller.stream;
   }
 
@@ -252,25 +283,26 @@ final _remotePort = ReceivePort();
 void _remote(msg) async {
   if (_actorTerminate == msg) {
     // we can only receive this message once the RemoteState has been initialized
-    _remoteState.callerPort.send(_Message(0, #actor_terminated));
+    _remoteState.callerPort.send(ActorMessage(0, #actor_terminated));
     await Future(_remotePort.close);
-  } else if (msg is _Message) {
+  } else if (msg is ActorMessage) {
     if (!_remoteState.isInitialized) {
       final data = msg.content as _BoostrapData;
       _remoteState.remoteHandler = data.handler;
       _remoteState.callerPort = data.sendPort;
       _remoteState.isInitialized = true;
+      if (data.mainActorPort != null) {
+        MainActor.setPort(data.mainActorPort!);
+        Actor.setMainActorPort(data.mainActorPort!);
+      }
       _remotePort.listen(_remote);
-      _remoteState.callerPort.send(_Message(msg.id, _remotePort.sendPort));
+      _remoteState.callerPort.send(ActorMessage(msg.id, _remotePort.sendPort));
     } else {
       Object? result;
       StackTrace? trace;
       var isError = false;
       try {
-        result = _remoteState.remoteHandler.handle(msg.content);
-        while (result is Future) {
-          result = await result;
-        }
+        result = await _remoteState.remoteHandler.handle(msg.content);
       } catch (e, _trace) {
         result = e;
         isError = true;
@@ -280,7 +312,7 @@ void _remote(msg) async {
       if (!isError && result is Stream) {
         try {
           await for (var item in result) {
-            _remoteState.callerPort.send(_Message(msg.id, item));
+            _remoteState.callerPort.send(ActorMessage(msg.id, item));
           }
           // actor doesn't know we're done if we don't tell it explicitly
           result = #actors_stream_done;
@@ -296,7 +328,7 @@ void _remote(msg) async {
         result = RemoteErrorException('$result');
       }
       _remoteState.callerPort
-          .send(_Message(msg.id, result, stackTraceString: trace?.toString()));
+          .send(ActorMessage(msg.id, result, stackTraceString: trace?.toString()));
     }
   } else {
     throw StateError('Unexpected message: $msg');

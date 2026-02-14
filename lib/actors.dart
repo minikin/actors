@@ -6,3 +6,6 @@ library actors;
 export 'src/actors_base.dart';
 export 'src/actor_group.dart';
 export 'src/local_messenger.dart';
+export 'src/main_actor.dart';
+export 'src/message_handler.dart';
+export 'src/stateful_actor.dart';

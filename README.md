@@ -109,3 +109,90 @@ messenger.close();
 ```
 
 This makes it possible to write code that works the same whether the message is handled locally or in another `Isolate`.
+
+## Advanced Actor Patterns
+
+The `actors` library provides advanced mixins to create more structured and "Swift-like" actors.
+
+### MessageHandler
+
+Use the `MessageHandler` mixin to handle multiple types of messages within a single `Handler`. This is much cleaner than using a large `switch` statement over the message type.
+
+```dart
+class MyHandler with Handler<Object, Object>, MessageHandler<Object, Object> {
+  @override
+  void registerHandlers() {
+    on<int>((n) => n * 2);
+    on<String>((s) => s.toUpperCase());
+  }
+}
+
+main() async {
+  final actor = Actor(MyHandler());
+  print(await actor.send(5)); // 10
+  print(await actor.send('hi')); // HI
+}
+```
+
+### MethodHandler and MethodActor
+
+For an even more ergonomic experience, use `MethodHandler` and `MethodActor`. This allows you to "call" methods on your actor using `Symbol`s, simulating a traditional object-oriented API while maintaining isolate isolation.
+
+```dart
+class BankAccount extends Handler<Object?, Object?> with MethodHandler {
+  int _balance = 0;
+
+  @override
+  void registerHandlers() {
+    register(#deposit, (int amount) => _balance += amount);
+    register(#withdraw, (int amount) => _balance -= amount);
+    register(#balance, () => _balance);
+  }
+}
+
+main() async {
+  final account = MethodActor(BankAccount());
+  await account.call(#deposit, [100]);
+  await account.call(#withdraw, [50]);
+  print(await account.call(#balance)); // 50
+  await account.close();
+}
+```
+
+### MainActor
+
+In many applications, worker isolates need to communicate back to the "Main" isolate (for example, to update the UI or access a shared database). The `MainActor` provides a simple way to achieve this.
+
+```dart
+class Logger with Handler<String, void> {
+  @override
+  void handle(String message) => print('Log: $message');
+}
+
+main() async {
+  // Initialize the MainActor in the main isolate
+  MainActor.init(Logger());
+
+  final worker = Actor.of((String msg) async {
+    // Send messages back to the Main isolate from anywhere!
+    await MainActor.send('Worker received: $msg');
+    return msg.length;
+  });
+
+  await worker.send('hello');
+  await worker.close();
+  MainActor.terminate();
+}
+```
+
+### LocalActor
+
+If you want to use the same actor-like interface but run the code in the local isolate, you can use `LocalActor`. This is useful for testing or for code that needs to be conditionally isolated.
+
+```dart
+class Counter extends LocalActor<int, int> {
+  int _count = 0;
+  @override
+  int handle(int n) => _count += n;
+}
+```
